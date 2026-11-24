@@ -245,6 +245,17 @@ def verify_url(url: str) -> dict:
         logger.warning("Classification failed: %s", e)
         result["category"] = "N/A"
 
+    # ── Step 4: External fact-check (Google News RSS & Google Fact Check) ──
+    try:
+        if result["title"]:
+            result["fact_check"] = verify_article(result["title"])
+        else:
+            result["fact_check"] = None
+    except Exception as e:
+        logger.warning("Fact-check failed: %s", e)
+        result["fact_check"] = None
+
+    # ── Step 5: Fake news detection (DistilBERT + Fact Check Ensemble) ───
     try:
         is_fake, credibility, breakdown = detect_fake_news(
             title=result["title"],
@@ -256,50 +267,26 @@ def verify_url(url: str) -> dict:
         )
         result["is_fake"] = is_fake
         result["credibility_score"] = round(credibility, 4)
-        result["explanation"] = breakdown.get("explanation_text", "")
+
+        explanation = breakdown.get("explanation_text", "")
+        # Highlight specific fact-check debunks if discovered
+        fc = result.get("fact_check") or {}
+        cr = fc.get("cross_reference") or {}
+        debunk_titles = cr.get("debunk_titles", [])
+        if debunk_titles and is_fake:
+            explanation = f"Flagged as Misleading. Fact-checkers reported: \"{debunk_titles[0]}\". {explanation}"
+        result["explanation"] = explanation
     except Exception as e:
         logger.warning("Fake news detection failed: %s", e)
         result["explanation"] = f"Detection error: {e}"
 
-    # ── Step 5: Keyword extraction ────────────────────────────────────
+    # ── Step 6: Keyword extraction ────────────────────────────────────
     try:
         text_for_keywords = result["clean_content"] or result["raw_content"] or ""
         result["keywords"] = extract_keywords(text_for_keywords, top_n=8)
     except Exception as e:
         logger.warning("Keyword extraction failed: %s", e)
         result["keywords"] = []
-
-    # ── Step 6: External fact-check ───────────────────────────────────
-    try:
-        if result["title"]:
-            fact_check_result = verify_article(result["title"])
-            result["fact_check"] = fact_check_result
-
-            # If credibility was borderline, let fact-check adjust it
-            v_score = fact_check_result.get("verification_score", 0.5)
-            if (
-                result["credibility_score"] is not None
-                and 0.3 <= result["credibility_score"] <= 0.6
-                and v_score != 0.5
-            ):
-                # Re-run detection with verification context for a refined score
-                try:
-                    is_fake, new_score, new_breakdown = detect_fake_news(
-                        title=result["title"],
-                        content=result["raw_content"],
-                        model=_fake_news_model,
-                        tokenizer=_fake_news_tokenizer,
-                        source=result["source"],
-                        verification_result=fact_check_result,
-                    )
-                    result["is_fake"] = is_fake
-                    result["credibility_score"] = round(new_score, 4)
-                    result["explanation"] = new_breakdown.get("explanation_text", "")
-                except Exception:
-                    pass  # Keep original score on re-run failure
-    except Exception as e:
-        logger.warning("Fact-check failed: %s", e)
-        result["fact_check"] = None
 
     return result
 

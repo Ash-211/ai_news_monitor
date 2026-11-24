@@ -6,6 +6,8 @@ Provides a verification_score (0.0 - 1.0) that feeds into the credibility pipeli
 
 import os
 import requests
+import xml.etree.ElementTree as ET
+from urllib.parse import quote
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -44,17 +46,111 @@ def _extract_search_keywords(title: str, max_words: int = 6) -> str:
     return " ".join(keywords[:max_words])
 
 
+# ── Known fact-checking outlets and debunk signal terms ───────────────────────
+_DEBUNK_TERMS = [
+    "fact check", "fact-check", "fake alert", "hoax", "debunk", "false claim",
+    "misleading", "not true", "myth", "busted", "fake news", "untrue", "fabricated",
+    "no, ", "won't", "wont", "did not", "was not declared", "claim is false",
+    "scam", "fraud", "false", "rumour", "rumor"
+]
+
+_FACTCHECK_DOMAINS = [
+    "snopes", "politifact", "factcheck", "factly", "boomlive", "boom live",
+    "alt news", "altnews", "vishvas news", "quint fit", "thip media", "lead stories"
+]
+
+
 def cross_reference_news(title: str, api_key: str = None) -> dict:
     """
-    NewsAPI cross-referencing is disabled to prevent 429 rate limit errors.
-    Returns neutral score.
+    Cross-references a headline against Google News RSS to verify authenticity:
+      1. Detects if professional fact-checkers have already flagged it as a HOAX / FAKE.
+      2. If not a hoax, measures how widely corroborated it is across reputable news outlets.
+    Free, no API key needed, no rate limits.
     """
-    return {
-        "score": 0.5,
-        "total_results": 0,
-        "matching_sources": [],
-        "status": "disabled"
-    }
+    if not title or len(title.strip()) < 10:
+        return {"score": 0.5, "total_results": 0, "matching_sources": [], "debunk_count": 0, "status": "skipped"}
+
+    try:
+        keywords = _extract_search_keywords(title, max_words=6)
+        if not keywords or len(keywords) < 5:
+            return {"score": 0.5, "total_results": 0, "matching_sources": [], "debunk_count": 0, "status": "skipped"}
+
+        encoded = quote(keywords)
+        url = f"https://news.google.com/rss/search?q={encoded}&hl=en"
+
+        resp = requests.get(url, headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            )
+        }, timeout=8)
+
+        if resp.status_code != 200:
+            print(f"  [CrossRef] Google News RSS returned {resp.status_code}")
+            return {"score": 0.5, "total_results": 0, "matching_sources": [], "debunk_count": 0, "status": "error"}
+
+        root = ET.fromstring(resp.content)
+        items = root.findall('.//item')
+        total_results = len(items)
+
+        sources = []
+        debunk_titles = []
+        debunk_count = 0
+
+        for item in items[:15]:
+            item_title_el = item.find('title')
+            item_source_el = item.find('source')
+            item_title = (item_title_el.text if item_title_el is not None else '').lower()
+            item_source = (item_source_el.text if item_source_el is not None else '').lower()
+
+            if item_source_el is not None and item_source_el.text:
+                sources.append(item_source_el.text)
+
+            is_debunk = (
+                any(term in item_title for term in _DEBUNK_TERMS)
+                or any(dom in item_source for dom in _FACTCHECK_DOMAINS)
+            )
+            if is_debunk:
+                debunk_count += 1
+                if item_title_el is not None and item_title_el.text:
+                    debunk_titles.append(item_title_el.text)
+
+        # ── Smart Scoring ─────────────────────────────────────────────────────
+        # Case A: Debunk articles found -> This is an active hoax/fake news!
+        if debunk_count >= 2:
+            score = 0.10
+        elif debunk_count == 1:
+            score = 0.25
+        # Case B: Zero outlets reporting -> completely unverified claim
+        elif total_results == 0:
+            score = 0.20
+        # Case C: Widely corroborated by legitimate reporting
+        elif total_results >= 15:
+            score = 0.90
+        elif total_results >= 8:
+            score = 0.80
+        elif total_results >= 4:
+            score = 0.65
+        else:
+            score = 0.45
+
+        print(f"  [CrossRef] Google News RSS: {total_results} results, {debunk_count} debunks -> score={score}")
+        return {
+            "score": round(score, 4),
+            "total_results": total_results,
+            "debunk_count": debunk_count,
+            "debunk_titles": debunk_titles[:3],
+            "matching_sources": list(dict.fromkeys(sources))[:5],
+            "status": "ok"
+        }
+
+    except requests.exceptions.Timeout:
+        print("  [CrossRef] Google News RSS timeout")
+        return {"score": 0.5, "total_results": 0, "matching_sources": [], "debunk_count": 0, "status": "error"}
+    except Exception as e:
+        print(f"  [CrossRef] Google News RSS error: {e}")
+        return {"score": 0.5, "total_results": 0, "matching_sources": [], "debunk_count": 0, "status": "error"}
 
 
 def check_fact_claim(title: str, api_key: str = None) -> dict:
@@ -143,27 +239,32 @@ def check_fact_claim(title: str, api_key: str = None) -> dict:
 
 def verify_article(title: str, newsapi_key: str = None, google_key: str = None) -> dict:
     """
-    Orchestrator: Runs Google Fact Check claim validation.
-    (NewsAPI has been removed to avoid rate limits and 429 errors).
+    Orchestrator: Runs Google News RSS cross-referencing AND
+    Google Fact Check claim validation.
     
     Returns:
         {
             "verification_score": float (0.0 - 1.0),
-            "cross_reference": { ... },   # Disabled placeholder
-            "fact_check": { ... },         # Google results
+            "cross_reference": { score, total_results, matching_sources, status },
+            "fact_check": { score, claims_found, ratings, ... },
         }
     """
+    cross_ref = cross_reference_news(title)
     fact_check = check_fact_claim(title, api_key=google_key)
     
-    # If Google Fact Check found verified claims, use its score; otherwise neutral 0.5
+    # Combine scores from both sources
     if fact_check.get("status") == "ok" and fact_check.get("claims_found", 0) > 0:
-        verification_score = fact_check["score"]
+        # Google Fact Check found relevant claims — weight it more heavily
+        verification_score = fact_check["score"] * 0.6 + cross_ref["score"] * 0.4
+    elif cross_ref.get("status") == "ok":
+        # No fact-check claims found, rely on cross-reference coverage
+        verification_score = cross_ref["score"]
     else:
-        verification_score = 0.5  # Neutral fallback
+        verification_score = 0.5  # Both failed — neutral fallback
     
     return {
         "verification_score": round(verification_score, 4),
-        "cross_reference": {"score": 0.5, "status": "disabled"},
+        "cross_reference": cross_ref,
         "fact_check": fact_check
     }
 
