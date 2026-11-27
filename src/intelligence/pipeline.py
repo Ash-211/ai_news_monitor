@@ -156,52 +156,47 @@ def run_intelligence_pipeline(batch_size: int = 100):
         session = None
 
         if fake_news_model and fake_news_tokenizer:
+            # ─── Step 4a: External Fact-Check & Google News RSS Debunk Check ──
+            # Matches url_verifier.py so batch articles receive the same verification
+            # signals (Google News RSS debunks/corroboration + Google Fact Check).
+            try:
+                import concurrent.futures
+                from src.intelligence.fact_checker import verify_article
+
+                print(f"  [4a] Running Google News RSS & Fact-Check on {len(batch_items)} articles...")
+
+                def _verify_item(item):
+                    title = item.get("title") or ""
+                    if not title:
+                        return
+                    try:
+                        v_res = verify_article(title)
+                        item["verification_result"] = v_res
+                        cr = v_res.get("cross_reference") or {}
+                        debunks = cr.get("debunk_titles", [])
+                        sources = cr.get("matching_sources", [])
+                        if debunks:
+                            item["verification"] = f"Debunked by fact-checkers: {debunks[0]}"
+                        elif sources:
+                            item["verification"] = f"Cross-validated by {cr.get('total_results', len(sources))} outlets ({', '.join(sources[:3])})."
+                        else:
+                            item["verification"] = "No major news outlets found reporting this claim."
+                    except Exception as err:
+                        print(f"  [4a] Verify failed for '{title[:40]}': {err}")
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+                    futures = [executor.submit(_verify_item, item) for item in batch_items]
+                    concurrent.futures.wait(futures)
+                print("  [OK] External verification complete for batch.")
+            except Exception as e:
+                print(f"  [WARN] External verification step skipped: {e}")
+
             analyzed_items = detect_batch(
                 batch_items,
                 model=fake_news_model, 
                 tokenizer=fake_news_tokenizer,
             )
             print(f"  [OK] Analyzed {len(batch_items)} articles for credibility.")
-            
-            # ─── Step 4b: External Fact-Check for "unsure" articles ────
-            try:
-                from src.intelligence.fact_checker import verify_article
-                
-                unsure_items = [
-                    item for item in batch_items 
-                    if item.get("analysis", {}).get("credibility_score") is not None 
-                    and 0.3 <= item["analysis"]["credibility_score"] <= 0.6
-                ]
-                
-                if unsure_items:
-                    # Cap at 5 to protect NewsAPI daily quota and prevent 429 errors
-                    sample_unsure = unsure_items[:5]
-                    print(f"\n  [4b] Running external fact-check on {len(sample_unsure)} 'unsure' articles...")
-                    verified_count = 0
-                    for item in sample_unsure:
-                        title = item.get("title") or ''
-                        verification = verify_article(title)
-                        v_score = verification.get("verification_score", 0.5)
-                        
-                        if v_score != 0.5:
-                            analysis = item["analysis"]
-                            llm_fact = analysis.get("fact_score", 0.5)
-                            model_score = analysis.get("model_score", 0.5)
-                            
-                            new_fact_score = (llm_fact + v_score) / 2.0
-                            new_final_score = (new_fact_score * 0.667) + (model_score * 0.333)
-                            
-                            from src.intelligence.fake_news import FAKE_THRESHOLD
-                            analysis["is_fake"] = bool(new_final_score < FAKE_THRESHOLD)
-                            analysis["credibility_score"] = round(new_final_score, 4)
-                            analysis["fact_score"] = new_fact_score
-                            analysis["verdict"] = "Potentially Misleading" if analysis["is_fake"] else "Likely Authentic"
-                            verified_count += 1
-                    print(f"  [OK] Externally verified {verified_count} articles.")
-                else:
-                    print("  [4b] No 'unsure' articles to fact-check.")
-            except Exception as e:
-                print(f"  [WARN] Fact-check step skipped: {e}")
 
         else:
             print("  [SKIP] Fake news detector not trained yet. Skipping.")

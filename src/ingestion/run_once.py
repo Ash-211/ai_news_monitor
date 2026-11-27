@@ -1,3 +1,4 @@
+import os
 import time
 from src.ingestion.fetcher import run_ingestion
 from src.ingestion.database import init_db
@@ -5,11 +6,15 @@ import requests
 
 def sync_fts():
     """Tell the API to refresh its FTS index and bust its cache."""
-    try:
-        requests.post("http://localhost:8000/api/refresh-fts", timeout=5)
-        print("  [FTS] Search index synced.")
-    except Exception:
-        pass
+    base_url = os.getenv("API_BASE_URL", "https://vinitsingare-ai-news-api.hf.space").rstrip("/")
+    for target in [f"{base_url}/api/refresh-fts", "http://localhost:8000/api/refresh-fts"]:
+        try:
+            resp = requests.post(target, timeout=10)
+            if resp.status_code == 200:
+                print(f"  [FTS] Search index synced ({target}).")
+                return
+        except Exception:
+            continue
 
 def run_once():
     print("Initializing Database...")

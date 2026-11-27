@@ -29,8 +29,14 @@ jobs:
 
       - name: Run Fetcher and ML Pipeline
         env:
-          # We will pass the secrets securely from GitHub Settings
+          # Pass secrets securely from GitHub Settings so daily ingestion matches production
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           NEWSAPI_KEY: ${{ secrets.NEWSAPI_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE_FACTCHECK_URL: ${{ secrets.HF_SPACE_FACTCHECK_URL }}
+          GOOGLE_FACTCHECK_KEY: ${{ secrets.GOOGLE_FACTCHECK_KEY }}
+          SIGHTENGINE_API_USER: ${{ secrets.SIGHTENGINE_API_USER }}
+          SIGHTENGINE_API_SECRET: ${{ secrets.SIGHTENGINE_API_SECRET }}
+          API_BASE_URL: https://vinitsingare-ai-news-api.hf.space
         run: |
           python -m src.ingestion.run_once
