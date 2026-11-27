@@ -37,13 +37,20 @@ user_sessions = {}  # { "919876543210": {"command": "news", "page": 1, "query": 
 #  Main Entry Point
 # ════════════════════════════════════════════════════════════════════════════
 
-async def handle_incoming_message(from_number: str, message_text: str) -> None:
+async def handle_incoming_message(
+    from_number: str,
+    message_text: str,
+    reply_collector: Optional[list] = None,
+) -> None:
     """
     Process an incoming WhatsApp message and send an appropriate response.
 
     Args:
-        from_number:  Sender's phone number (international format).
-        message_text: The raw text of the message.
+        from_number:     Sender's phone number (international format).
+        message_text:    The raw text of the message.
+        reply_collector: Optional list; when provided (Twilio TwiML mode),
+                         formatted replies are appended here instead of calling
+                         the outbound REST API.
     """
     text = message_text.strip().lower()
     logger.info("📩 Message from %s: %s", from_number, text[:100])
@@ -61,7 +68,7 @@ async def handle_incoming_message(from_number: str, message_text: str) -> None:
             user_sessions[from_number] = {"command": "news", "page": 1, "target_date": target_date}
 
         elif text in ("categories", "show_categories"):
-            response = await _get_categories(from_number)
+            response = await _get_categories(from_number, reply_collector=reply_collector)
 
         elif text.startswith("category "):
             category_name = message_text.strip()[9:].strip()
@@ -104,7 +111,7 @@ async def handle_incoming_message(from_number: str, message_text: str) -> None:
             response = _unknown_command()
 
         if response is not None:
-            await send_whatsapp_message(from_number, response)
+            await send_whatsapp_message(from_number, response, reply_collector=reply_collector)
             
             # Send interactive buttons after text response
             buttons = [
@@ -112,13 +119,16 @@ async def handle_incoming_message(from_number: str, message_text: str) -> None:
                 {"id": "show_categories", "title": "📂 Categories"},
                 {"id": "show_help", "title": "❓ Help"}
             ]
-            await send_interactive_buttons(from_number, "What would you like to do next?", buttons)
+            await send_interactive_buttons(
+                from_number, "What would you like to do next?", buttons, reply_collector=reply_collector
+            )
 
     except Exception as e:
         logger.exception("❌ Error handling message from %s: %s", from_number, e)
         await send_whatsapp_message(
             from_number,
-            "⚠️ Something went wrong while processing your request. Please try again later."
+            "⚠️ Something went wrong while processing your request. Please try again later.",
+            reply_collector=reply_collector,
         )
 
 
@@ -230,7 +240,7 @@ def _search_news(query: str, page: int = 1) -> str:
 
 # ── Categories ─────────────────────────────────────────────────────────────
 
-async def _get_categories(to: str) -> Optional[str]:
+async def _get_categories(to: str, reply_collector: Optional[list] = None) -> Optional[str]:
     """List all news categories with article counts."""
     session = get_session()
     try:
@@ -265,7 +275,8 @@ async def _get_categories(to: str) -> Optional[str]:
             body="Here are the available news categories:",
             button_text="View Categories",
             sections=sections,
-            header="📂 News Categories"
+            header="📂 News Categories",
+            reply_collector=reply_collector,
         )
         return None
 

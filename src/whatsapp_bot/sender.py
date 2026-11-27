@@ -48,10 +48,13 @@ def _format_twilio_number(number: str) -> str:
     return f"whatsapp:{num}"
 
 
-async def send_whatsapp_message(to: str, body: str) -> dict:
+async def send_whatsapp_message(to: str, body: str, reply_collector: list = None) -> dict:
     """
-    Send a plain-text WhatsApp message to a recipient via Twilio or Meta.
+    Send a plain-text WhatsApp message to a recipient via TwiML collector, Twilio REST, or Meta.
     """
+    if reply_collector is not None:
+        reply_collector.extend(_split_message(body, 1550))
+        return {"status": "collected_for_twiml"}
     if _use_twilio():
         return await _send_via_twilio(to, body)
     return await _send_via_meta(to, body)
@@ -130,8 +133,10 @@ async def _send_via_meta(to: str, body: str) -> dict:
     return last_response
 
 
-async def send_interactive_buttons(to: str, body: str, buttons: list, header: str = None, footer: str = None) -> dict:
-    if _use_twilio():
+async def send_interactive_buttons(
+    to: str, body: str, buttons: list, header: str = None, footer: str = None, reply_collector: list = None
+) -> dict:
+    if reply_collector is not None or _use_twilio():
         cmd_map = {
             "more_news": "more",
             "show_categories": "categories",
@@ -141,7 +146,7 @@ async def send_interactive_buttons(to: str, body: str, buttons: list, header: st
             f"*{cmd_map.get(btn['id'], btn['title'])}*" for btn in buttons[:3]
         )
         msg = f"{body}\nReply with: {options}"
-        return await send_whatsapp_message(to, msg)
+        return await send_whatsapp_message(to, msg, reply_collector=reply_collector)
 
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
         logger.error("❌ WHATSAPP_TOKEN or WHATSAPP_PHONE_ID not set in environment.")
@@ -186,8 +191,10 @@ async def send_interactive_buttons(to: str, body: str, buttons: list, header: st
             return {"error": str(e)}
 
 
-async def send_interactive_list(to: str, body: str, button_text: str, sections: list, header: str = None, footer: str = None) -> dict:
-    if _use_twilio():
+async def send_interactive_list(
+    to: str, body: str, button_text: str, sections: list, header: str = None, footer: str = None, reply_collector: list = None
+) -> dict:
+    if reply_collector is not None or _use_twilio():
         lines = []
         if header:
             lines.append(f"*{header}*\n")
@@ -197,7 +204,7 @@ async def send_interactive_list(to: str, body: str, button_text: str, sections: 
                 desc = f" ({row['description']})" if row.get("description") else ""
                 lines.append(f"{idx}. *{row['title']}*{desc}")
         lines.append("\n_Reply with:_ *category <name>* (e.g. `category World`)")
-        return await send_whatsapp_message(to, "\n".join(lines))
+        return await send_whatsapp_message(to, "\n".join(lines), reply_collector=reply_collector)
 
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
         logger.error("❌ WHATSAPP_TOKEN or WHATSAPP_PHONE_ID not set in environment.")

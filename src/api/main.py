@@ -37,11 +37,7 @@ def _self_ping_loop():
     import urllib.request
     service_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
     if not service_url:
-        space_host = os.getenv("SPACE_HOST", "").strip()
-        if space_host:
-            service_url = f"https://{space_host}"
-    if not service_url:
-        _selfping_logger.warning("Neither RENDER_EXTERNAL_URL nor SPACE_HOST set — self-ping disabled.")
+        _selfping_logger.info("RENDER_EXTERNAL_URL not set — internal self-ping disabled (use UptimeRobot for HF Spaces).")
         return
 
     ping_url = f"{service_url.rstrip('/')}/health"
@@ -228,7 +224,7 @@ def read_root():
     return {"message": "AI News API is running.", "status": "active"}
 
 # ── Health check endpoint (used by self-ping and GitHub Actions wake-up) ──────
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     now_ist = datetime.now(IST).strftime("%I:%M %p IST")
     return {"status": "alive", "time_ist": now_ist, "active": _is_active_hours()}
@@ -452,15 +448,21 @@ async def whatsapp_incoming(request: Request):
     content_type = request.headers.get("content-type", "").lower()
 
     if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        from xml.sax.saxutils import escape as xml_escape
         form = await request.form()
         from_number = str(form.get("From", "")).strip()
         message_text = str(form.get("Body", "")).strip()
 
+        twiml_parts = ['<?xml version="1.0" encoding="UTF-8"?>', "<Response>"]
         if from_number and message_text:
             from src.whatsapp_bot.handler import handle_incoming_message
-            asyncio.create_task(handle_incoming_message(from_number, message_text))
+            replies = []
+            await handle_incoming_message(from_number, message_text, reply_collector=replies)
+            for msg in replies:
+                twiml_parts.append(f"<Message>{xml_escape(msg)}</Message>")
+        twiml_parts.append("</Response>")
 
-        return Response(content="<Response></Response>", media_type="application/xml")
+        return Response(content="".join(twiml_parts), media_type="application/xml")
 
     body = await request.json()
 
