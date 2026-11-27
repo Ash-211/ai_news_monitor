@@ -582,8 +582,16 @@ def scan_all_platforms(
         safe_title = item['title'][:60].encode('ascii', 'ignore').decode()
         print(f"  [{i+1}/{len(news_items)}] Fetching Evidence | {safe_title}...")
         if item.get("platform") != "gnews":
+            from src.intelligence.fact_checker import verify_article
             cv = cross_validate_claim(item.get("title", ""))
-            item["verification"] = cv.get("evidence_string", "No major news outlets are reporting this.")
+            v_res = verify_article(item.get("title", ""))
+            item["verification_result"] = v_res
+            cr = v_res.get("cross_reference") or {}
+            debunks = cr.get("debunk_titles", [])
+            if debunks:
+                item["verification"] = f"Debunked by fact-checkers: {debunks[0]}"
+            else:
+                item["verification"] = cv.get("evidence_string", "No major news outlets are reporting this.")
         else:
             item["verification"] = "Verified GNews source."
 

@@ -502,6 +502,8 @@ def generate_explanation(score: float, title: str = "", content: str = "",
             trust_factors.append(f"published by {source}, a recognised and established news outlet")
 
     # ── External verification ─────────────────────────────────────────
+    debunk_note = ""
+    corroboration_note = ""
     if verification_result and isinstance(verification_result, dict):
         v_score = verification_result.get("verification_score", 0.5)
         cross_ref = verification_result.get("cross_reference", {})
@@ -509,12 +511,18 @@ def generate_explanation(score: float, title: str = "", content: str = "",
 
         total_outlets = cross_ref.get("total_results", 0)
         claims_found = fact_check.get("claims_found", 0)
+        debunk_titles = cross_ref.get("debunk_titles", [])
+        matching_sources = cross_ref.get("matching_sources", [])
 
-        if v_score >= 0.7:
+        if debunk_titles:
+            debunk_note = f"Fact-checkers have flagged this claim (e.g., \"{debunk_titles[0][:100]}\")."
+            risk_factors.append(f"active fact-check debunks found ({len(debunk_titles)} match(es))")
+        elif v_score >= 0.7:
+            outlet_list = f" including {', '.join(matching_sources[:3])}" if matching_sources else ""
             if total_outlets > 5:
-                trust_factors.append(f"widely corroborated — {total_outlets} other outlets are reporting the same story")
+                trust_factors.append(f"widely corroborated — {total_outlets} other outlets{outlet_list} are reporting the same story")
             elif total_outlets > 0:
-                trust_factors.append(f"corroborated by {total_outlets} other news source(s)")
+                trust_factors.append(f"corroborated by {total_outlets} news source(s){outlet_list}")
         elif v_score <= 0.3:
             if claims_found > 0:
                 ratings = fact_check.get("ratings", [])
@@ -524,15 +532,38 @@ def generate_explanation(score: float, title: str = "", content: str = "",
                     risk_factors.append("external fact-checkers have flagged related claims")
             elif total_outlets == 0:
                 risk_factors.append("no other major outlets are reporting this story, raising exclusivity concerns")
-
-
+    elif verification_result and isinstance(verification_result, str):
+        v_str = verification_result.strip()
+        if "Debunked by" in v_str:
+            debunk_note = v_str
+            risk_factors.append("external fact-checkers have debunked this claim")
+        elif "No major news outlets" in v_str or "could not be cross-validated" in v_str:
+            risk_factors.append("no corroborating coverage found across major news outlets")
+        elif v_str:
+            # Parse "- Outlet: Headline" lines from trending_scraper cross_validate_claim
+            matched_outlets = []
+            for line in v_str.splitlines():
+                line = line.strip()
+                if line.startswith("- ") and ":" in line:
+                    matched_outlets.append(line[2:].split(":", 1)[0].strip())
+            if matched_outlets:
+                unique_outlets = list(dict.fromkeys(matched_outlets))[:3]
+                corroboration_note = f"Similar coverage found on {', '.join(unique_outlets)}."
+                trust_factors.append(f"cross-referenced with {', '.join(unique_outlets)}")
+            elif "Cross-validated by" in v_str:
+                corroboration_note = v_str
+                trust_factors.append("cross-validated against external news sources")
 
     # ── Build the explanation prompt ──────────────────────────────────
     prompt = f"Article Title: {title}\n"
     if source: prompt += f"Source: {source}\n"
     prompt += f"Transformer Grammar Score: {int(score*100)}%\n"
-    if isinstance(verification_result, str):
+    if isinstance(verification_result, str) and verification_result.strip():
         prompt += f"RAG Evidence: {verification_result}\n"
+    elif debunk_note:
+        prompt += f"RAG Evidence: {debunk_note}\n"
+    elif trust_factors:
+        prompt += f"RAG Evidence: {'; '.join(trust_factors)}\n"
     
     prompt += "\nWrite a detailed, dynamic explanation of exactly what the AI models think about this article's credibility. Act as an ensemble fact-checker merging the grammar score and the fetched evidence. Your explanation must be between 4 and 6 sentences long."
 
@@ -570,21 +601,29 @@ def generate_explanation(score: float, title: str = "", content: str = "",
     if explanation and len(explanation) >= 15:
         return explanation
         
-    # Rich dynamic fallback explanation if AI model APIs are unavailable
+    # Rich, post-specific fallback explanation if external LLM Space is unavailable
+    short_title = (title[:80] + "…") if len(title) > 80 else title
+    source_label = f" from {source}" if source else ""
     lines = []
+    if short_title:
+        lines.append(
+            f"Analysis of \"{short_title}\"{source_label} yielded a {int(score * 100)}% linguistic authenticity score."
+        )
+    if debunk_note:
+        lines.append(debunk_note)
+    if corroboration_note:
+        lines.append(corroboration_note)
     if trust_factors:
-        lines.append(f"Key credibility indicators include: {'; '.join(trust_factors)}.")
+        lines.append(f"Credibility signals: {'; '.join(trust_factors)}.")
     if risk_factors:
-        lines.append(f"Potential concerns identified: {'; '.join(risk_factors)}.")
+        lines.append(f"Risk indicators: {'; '.join(risk_factors)}.")
     if not trust_factors and not risk_factors:
         if score >= 0.70:
-            lines.append("The content exhibits typical formatting and stylistic traits consistent with reliable news reporting.")
+            lines.append("The headline and phrasing align with standard factual reporting patterns.")
         elif score <= 0.40:
-            lines.append("The article exhibits patterns commonly associated with sensationalized or unverified claims.")
+            lines.append("The phrasing exhibits patterns associated with sensationalized or unverified claims.")
         else:
-            lines.append("The content shows a neutral mix of indicators requiring further cross-source verification.")
-    
-    lines.append("This assessment combines automated linguistic pattern analysis with real-time news source verification.")
+            lines.append("The claim shows mixed linguistic indicators and requires additional cross-source verification.")
     return " ".join(lines)
 
 
@@ -681,10 +720,13 @@ def _process_batch_chunk(items: list, model=None, tokenizer=None) -> list:
         item["_local_score"] = local_score
         
         snippet = (content[:250] + '...') if len(content) > 250 else content
+        evidence = item.get("verification", "")
         prompt_lines.append(f"--- Article [{i}] ---")
         prompt_lines.append(f"Title: {title}")
         if source:
             prompt_lines.append(f"Source: {source}")
+        if evidence:
+            prompt_lines.append(f"Evidence: {str(evidence)[:300]}")
         if snippet:
             prompt_lines.append(f"Content: {snippet}\n")
 
@@ -725,6 +767,14 @@ ARTICLES:
         if isinstance(parsed_results, list) and len(parsed_results) == len(items):
             for i, res in enumerate(parsed_results):
                 fact_score = float(res.get("fact_score", res.get("score", 0.5)))
+                v_res = items[i].get("verification_result")
+                if isinstance(v_res, dict):
+                    ext_score = v_res.get("verification_score", 0.5)
+                    cr = v_res.get("cross_reference") or {}
+                    if cr.get("debunk_count", 0) >= 1:
+                        fact_score = min(fact_score, ext_score)
+                    elif ext_score != 0.5:
+                        fact_score = (fact_score + ext_score) / 2.0
                 local_score = items[i].get("_local_score", 0.5)
                 final_score = (local_score * 0.333) + (fact_score * 0.667)
                 explanation = res.get("explanation")
@@ -732,14 +782,20 @@ ARTICLES:
                     ev = res["evidence"]
                     explanation = " ".join(ev) if isinstance(ev, list) else str(ev)
                 if not explanation:
-                    explanation = "Verified by ensemble AI."
+                    explanation = generate_explanation(
+                        local_score,
+                        title=items[i].get("title", ""),
+                        content=items[i].get("content", ""),
+                        source=items[i].get("source", ""),
+                        verification_result=v_res or items[i].get("verification", ""),
+                    )
 
                 items[i]["analysis"] = {
                     "is_fake": bool(final_score < FAKE_THRESHOLD),
                     "credibility_score": round(final_score, 4),
                     "explanation": explanation,
                     "verdict": "Potentially Misleading" if final_score < FAKE_THRESHOLD else "Likely Authentic",
-                    "fact_score": fact_score,
+                    "fact_score": round(fact_score, 4),
                     "model_score": local_score
                 }
                 if "_local_score" in items[i]:
@@ -753,7 +809,7 @@ ARTICLES:
         title = item.get("title", "")
         content = item.get("content", title)
         source = item.get("source", "")
-        verification = item.get("verification", "")
+        verification = item.get("verification_result") or item.get("verification", "")
         
         is_fake, final_score, breakdown = detect_fake_news(
             title=title, content=content, model=model, tokenizer=tokenizer, 
