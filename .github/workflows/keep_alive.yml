@@ -57,6 +57,12 @@ jobs:
           echo "Pinging Discord Bot service..."
           curl -sf --max-time 30 "${{ secrets.RENDER_DISCORD_BOT_URL }}/ping" || echo "⚠️ Bot may be cold-starting (normal)"
 
+      - name: Wake up Hugging Face Space API (WhatsApp + Verify)
+        if: steps.time_check.outputs.should_ping == 'true'
+        run: |
+          echo "Pinging Hugging Face Space..."
+          curl -sf --max-time 30 "https://vinitsingare-ai-news-api.hf.space/health" || echo "⚠️ HF Space may be cold-starting"
+
       - name: Done
         if: steps.time_check.outputs.should_ping == 'true'
         run: echo "✅ Wake-up pings sent at $(TZ='Asia/Kolkata' date '+%I:%M %p IST'). Self-ping will take over."

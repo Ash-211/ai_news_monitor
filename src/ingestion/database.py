@@ -112,17 +112,25 @@ def _is_postgres():
     return db_url.startswith('postgresql')
 
 
+_cached_engine = None
+_cached_session_factory = None
+
+
 def get_engine():
     """
-    Initializes and returns the database engine.
+    Initializes and returns a singleton database engine.
     Uses DATABASE_URL from .env if available (Neon PostgreSQL),
     otherwise falls back to local SQLite.
     """
+    global _cached_engine
+    if _cached_engine is not None:
+        return _cached_engine
+
     db_url = os.getenv('DATABASE_URL', '').strip()
 
     if db_url and db_url.startswith('postgresql'):
         # Cloud PostgreSQL (Neon) with auto-reconnect and keepalives to prevent SSL timeout drops
-        engine = create_engine(
+        _cached_engine = create_engine(
             db_url, 
             echo=False, 
             pool_pre_ping=True, 
@@ -134,15 +142,15 @@ def get_engine():
                 'keepalives_count': 5
             }
         )
-        return engine
+        return _cached_engine
 
     # Fallback: Local SQLite
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     data_dir = os.path.join(base_dir, 'data')
     os.makedirs(data_dir, exist_ok=True)
     db_path = f"sqlite:///{os.path.join(data_dir, 'database.sqlite')}"
-    engine = create_engine(db_path, echo=False, connect_args={'timeout': 15})
-    return engine
+    _cached_engine = create_engine(db_path, echo=False, connect_args={'timeout': 15})
+    return _cached_engine
 
 def init_db():
     """
@@ -174,11 +182,12 @@ def init_db():
 
 def get_session():
     """
-    Returns a new database session instance.
+    Returns a new database session instance backed by the singleton engine.
     """
-    engine = get_engine()
-    Session = sessionmaker(bind=engine)
-    return Session()
+    global _cached_session_factory
+    if _cached_session_factory is None:
+        _cached_session_factory = sessionmaker(bind=get_engine())
+    return _cached_session_factory()
 
 if __name__ == "__main__":
     # Test initialization
