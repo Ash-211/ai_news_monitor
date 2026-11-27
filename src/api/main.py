@@ -37,7 +37,11 @@ def _self_ping_loop():
     import urllib.request
     service_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
     if not service_url:
-        _selfping_logger.warning("RENDER_EXTERNAL_URL not set — self-ping disabled.")
+        space_host = os.getenv("SPACE_HOST", "").strip()
+        if space_host:
+            service_url = f"https://{space_host}"
+    if not service_url:
+        _selfping_logger.warning("Neither RENDER_EXTERNAL_URL nor SPACE_HOST set — self-ping disabled.")
         return
 
     ping_url = f"{service_url.rstrip('/')}/health"
@@ -442,10 +446,22 @@ def whatsapp_verify(request: Request):
 @app.post("/whatsapp-webhook")
 async def whatsapp_incoming(request: Request):
     """
-    Receives incoming WhatsApp messages from Meta's Cloud API.
-    Extracts the sender's phone number and message text, then
-    delegates to the WhatsApp handler for processing.
+    Receives incoming WhatsApp messages from Twilio (form-urlencoded) or
+    Meta's Cloud API (JSON), then delegates to the WhatsApp handler.
     """
+    content_type = request.headers.get("content-type", "").lower()
+
+    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        form = await request.form()
+        from_number = str(form.get("From", "")).strip()
+        message_text = str(form.get("Body", "")).strip()
+
+        if from_number and message_text:
+            from src.whatsapp_bot.handler import handle_incoming_message
+            asyncio.create_task(handle_incoming_message(from_number, message_text))
+
+        return Response(content="<Response></Response>", media_type="application/xml")
+
     body = await request.json()
 
     try:
@@ -482,7 +498,11 @@ async def whatsapp_incoming(request: Request):
 
 @app.get("/api/whatsapp-info")
 def get_whatsapp_info():
-    bot_number = os.getenv("WHATSAPP_BOT_NUMBER", "")
+    bot_number = os.getenv("WHATSAPP_BOT_NUMBER", "").strip()
+    if not bot_number:
+        twilio_from = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
+        if twilio_from:
+            bot_number = twilio_from.replace("whatsapp:", "").lstrip("+")
     return {"bot_number": bot_number, "available": bool(bot_number)}
 
 # ── Deepfake Detection ────────────────────────────────────────────────────────

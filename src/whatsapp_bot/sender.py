@@ -1,12 +1,17 @@
 """
-sender.py — WhatsApp message sender via Meta Cloud API.
+sender.py — WhatsApp message sender via Twilio WhatsApp API or Meta Cloud API.
 
-Sends text replies to users through the WhatsApp Business Cloud API.
-Uses httpx for async HTTP requests.
+Automatically uses Twilio if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN are set,
+otherwise falls back to Meta's WhatsApp Business Cloud API.
 
-Required environment variables:
-    WHATSAPP_TOKEN     – Permanent access token from Meta Developer dashboard.
-    WHATSAPP_PHONE_ID  – Phone number ID from the WhatsApp Business API setup.
+Twilio environment variables:
+    TWILIO_ACCOUNT_SID    – Twilio Account SID
+    TWILIO_AUTH_TOKEN     – Twilio Auth Token
+    TWILIO_WHATSAPP_FROM  – Sandbox/sender number (default: whatsapp:+14155238886)
+
+Meta environment variables (fallback):
+    WHATSAPP_TOKEN        – Permanent access token from Meta Developer dashboard.
+    WHATSAPP_PHONE_ID     – Phone number ID from the WhatsApp Business API setup.
 """
 
 import os
@@ -18,27 +23,72 @@ load_dotenv()
 
 logger = logging.getLogger("whatsapp_bot.sender")
 
-GRAPH_API_VERSION = "v21.0"
-WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
-WHATSAPP_PHONE_ID = os.getenv("WHATSAPP_PHONE_ID", "")
+# Twilio config
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+TWILIO_WHATSAPP_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886").strip()
 
+# Meta fallback config
+GRAPH_API_VERSION = "v21.0"
+WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "").strip()
+WHATSAPP_PHONE_ID = os.getenv("WHATSAPP_PHONE_ID", "").strip()
 BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{WHATSAPP_PHONE_ID}/messages"
+
+
+def _use_twilio() -> bool:
+    return bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN)
+
+
+def _format_twilio_number(number: str) -> str:
+    num = number.strip()
+    if num.startswith("whatsapp:"):
+        return num
+    if not num.startswith("+"):
+        num = f"+{num}"
+    return f"whatsapp:{num}"
 
 
 async def send_whatsapp_message(to: str, body: str) -> dict:
     """
-    Send a plain-text WhatsApp message to a recipient.
-
-    Args:
-        to:   Recipient phone number in international format (e.g. "919876543210").
-        body: The message text to send. WhatsApp supports *bold*, _italic_,
-              ~strikethrough~, and ```monospace``` formatting.
-
-    Returns:
-        The JSON response from Meta's API, or an error dict on failure.
+    Send a plain-text WhatsApp message to a recipient via Twilio or Meta.
     """
+    if _use_twilio():
+        return await _send_via_twilio(to, body)
+    return await _send_via_meta(to, body)
+
+
+async def _send_via_twilio(to: str, body: str) -> dict:
+    url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
+    from_num = _format_twilio_number(TWILIO_WHATSAPP_FROM or "+14155238886")
+    to_num = _format_twilio_number(to)
+
+    # Twilio WhatsApp limit is 1600 characters per message
+    chunks = _split_message(body, 1550)
+    last_response = {}
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        for idx, chunk in enumerate(chunks, start=1):
+            try:
+                resp = await client.post(
+                    url,
+                    auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+                    data={"From": from_num, "To": to_num, "Body": chunk},
+                )
+                last_response = resp.json()
+                if resp.status_code not in (200, 201):
+                    logger.error("⚠️ Twilio API error (status %s): %s", resp.status_code, last_response)
+                else:
+                    logger.info("✅ Twilio message sent to %s (chunk %d/%d)", to_num, idx, len(chunks))
+            except httpx.HTTPError as e:
+                logger.exception("❌ HTTP error sending Twilio WhatsApp message: %s", e)
+                return {"error": str(e)}
+
+    return last_response
+
+
+async def _send_via_meta(to: str, body: str) -> dict:
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
-        logger.error("❌ WHATSAPP_TOKEN or WHATSAPP_PHONE_ID not set in environment.")
+        logger.error("❌ Neither Twilio nor Meta WhatsApp credentials are configured.")
         return {"error": "WhatsApp credentials not configured."}
 
     headers = {
@@ -46,18 +96,16 @@ async def send_whatsapp_message(to: str, body: str) -> dict:
         "Content-Type": "application/json",
     }
 
-    # WhatsApp has a 4096 character limit per message.
-    # If the body is longer, we split it into multiple messages.
-    MAX_LEN = 4096
-    chunks = _split_message(body, MAX_LEN)
+    # Meta WhatsApp has a 4096 character limit per message.
+    chunks = _split_message(body, 4096)
 
     last_response = {}
     async with httpx.AsyncClient(timeout=30.0) as client:
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks, start=1):
             payload = {
                 "messaging_product": "whatsapp",
                 "recipient_type": "individual",
-                "to": to,
+                "to": to.replace("whatsapp:", "").lstrip("+"),
                 "type": "text",
                 "text": {"preview_url": True, "body": chunk},
             }
@@ -73,7 +121,7 @@ async def send_whatsapp_message(to: str, body: str) -> dict:
                         last_response,
                     )
                 else:
-                    logger.info("✅ Message sent to %s (chunk %d/%d)", to, chunks.index(chunk) + 1, len(chunks))
+                    logger.info("✅ Message sent to %s (chunk %d/%d)", to, idx, len(chunks))
 
             except httpx.HTTPError as e:
                 logger.exception("❌ HTTP error sending WhatsApp message: %s", e)
@@ -83,6 +131,18 @@ async def send_whatsapp_message(to: str, body: str) -> dict:
 
 
 async def send_interactive_buttons(to: str, body: str, buttons: list, header: str = None, footer: str = None) -> dict:
+    if _use_twilio():
+        cmd_map = {
+            "more_news": "more",
+            "show_categories": "categories",
+            "show_help": "help",
+        }
+        options = "  •  ".join(
+            f"*{cmd_map.get(btn['id'], btn['title'])}*" for btn in buttons[:3]
+        )
+        msg = f"{body}\nReply with: {options}"
+        return await send_whatsapp_message(to, msg)
+
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
         logger.error("❌ WHATSAPP_TOKEN or WHATSAPP_PHONE_ID not set in environment.")
         return {"error": "WhatsApp credentials not configured."}
@@ -127,6 +187,18 @@ async def send_interactive_buttons(to: str, body: str, buttons: list, header: st
 
 
 async def send_interactive_list(to: str, body: str, button_text: str, sections: list, header: str = None, footer: str = None) -> dict:
+    if _use_twilio():
+        lines = []
+        if header:
+            lines.append(f"*{header}*\n")
+        lines.append(body)
+        for sec in sections:
+            for idx, row in enumerate(sec.get("rows", []), start=1):
+                desc = f" ({row['description']})" if row.get("description") else ""
+                lines.append(f"{idx}. *{row['title']}*{desc}")
+        lines.append("\n_Reply with:_ *category <name>* (e.g. `category World`)")
+        return await send_whatsapp_message(to, "\n".join(lines))
+
     if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
         logger.error("❌ WHATSAPP_TOKEN or WHATSAPP_PHONE_ID not set in environment.")
         return {"error": "WhatsApp credentials not configured."}
